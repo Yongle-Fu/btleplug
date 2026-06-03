@@ -582,7 +582,8 @@ impl ApiPeripheral for Peripheral {
                                             .unwrap_or(Vec::new())
                                             .into_iter()
                                             .map(|descriptor| {
-                                                let descriptor = BLEDescriptor::new(descriptor);
+                                                let descriptor =
+                                                    BLEDescriptor::new(c.clone(), descriptor);
                                                 (descriptor.uuid(), descriptor)
                                             })
                                             .collect(),
@@ -724,6 +725,14 @@ impl ApiPeripheral for Peripheral {
         let mut device = self.shared.device.lock().await;
         match &mut *device {
             Some(device) => device.request_connection_parameters(preset),
+            None => Err(Error::NotConnected),
+        }
+    }
+
+    async fn pair(&self) -> Result<()> {
+        let device = self.shared.device.lock().await;
+        match &*device {
+            Some(device) => utils::pair_device(&device.device).await,
             None => Err(Error::NotConnected),
         }
     }
