@@ -22,15 +22,53 @@ use windows::{
         BluetoothLEPreferredConnectionParameters, BluetoothLEPreferredConnectionParametersRequest,
         GenericAttributeProfile::{
             GattCharacteristic, GattCommunicationStatus, GattDescriptor, GattDeviceService,
-            GattDeviceServicesResult, GattSession, GattSharingMode,
+            GattDeviceServicesResult, GattOpenStatus, GattSession, GattSharingMode,
         },
     },
     Foundation::TypedEventHandler,
 };
+use windows_future::IAsyncOperation;
 
-/// Timeout for uncached GATT operations before falling back to cached mode.
-/// Some Windows BLE drivers hang indefinitely on uncached requests (see #325).
-const GATT_CACHE_TIMEOUT: Duration = Duration::from_secs(5);
+const GATT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// The caller may cancel discovery before the per-query timeout expires.
+struct PendingQuery<'a, T: windows::core::RuntimeType + 'static>(Option<&'a IAsyncOperation<T>>);
+
+impl<T: windows::core::RuntimeType + 'static> Drop for PendingQuery<'_, T> {
+    fn drop(&mut self) {
+        if let Some(operation) = self.0
+            && let Err(error) = operation.Cancel()
+        {
+            debug!("Failed to cancel GATT discovery: {error:?}");
+        }
+    }
+}
+
+async fn discover_gatt_metadata<T: windows::core::RuntimeType + 'static>(
+    attribute: &str,
+    query: impl Fn(BluetoothCacheMode) -> windows::core::Result<IAsyncOperation<T>>,
+) -> Result<T> {
+    // Windows queries the device on a cache miss and invalidates the cache on
+    // Service Changed. Starting uncached can stall subsequent requests (#325).
+    for cache_mode in [BluetoothCacheMode::Cached, BluetoothCacheMode::Uncached] {
+        let operation = query(cache_mode)?;
+        let mut pending = PendingQuery(Some(&operation));
+        match timeout(GATT_DISCOVERY_TIMEOUT, operation.clone().into_future()).await {
+            Ok(result) => {
+                pending.0 = None;
+                return Ok(result?);
+            }
+            Err(_) => {
+                drop(pending);
+                if cache_mode == BluetoothCacheMode::Cached {
+                    warn!("Cached GATT {attribute} discovery timed out; retrying uncached");
+                }
+            }
+        }
+    }
+    warn!("Uncached GATT {attribute} discovery timed out");
+    Err(Error::TimedOut(GATT_DISCOVERY_TIMEOUT * 2))
+}
 
 pub type ConnectedEventHandler = Box<dyn Fn(bool) + Send>;
 pub type MaxPduSizeChangedEventHandler = Box<dyn Fn(u16) + Send>;
@@ -72,11 +110,13 @@ impl BLEDevice {
             .ConnectionStatusChanged(&connection_status_handler)
             .map_err(|_| Error::Other("Could not add connection status handler".into()))?;
 
-        max_pdu_size_changed(gatt_session.MaxPduSize().unwrap());
+        max_pdu_size_changed(gatt_session.MaxPduSize()?);
         let max_pdu_size_changed_handler =
             TypedEventHandler::<GattSession, _>::new(move |sender, _| {
-                if let Some(sender) = sender.as_ref() {
-                    max_pdu_size_changed(sender.MaxPduSize().unwrap());
+                if let Some(sender) = sender.as_ref()
+                    && let Ok(size) = sender.MaxPduSize()
+                {
+                    max_pdu_size_changed(size);
                 }
                 Ok(())
             });
@@ -103,7 +143,10 @@ impl BLEDevice {
             .device
             .GetGattServicesWithCacheModeAsync(cache_mode)
             .map_err(winrt_error)?;
-        let service_result = async_op.await.map_err(winrt_error)?;
+        let mut pending = PendingQuery(Some(&async_op));
+        let service_result = async_op.clone().await;
+        pending.0 = None;
+        let service_result = service_result.map_err(winrt_error)?;
         Ok(service_result)
     }
 
@@ -128,36 +171,43 @@ impl BLEDevice {
         Ok(status == BluetoothConnectionStatus::Connected)
     }
 
+    // Only open services that refused discovery. Opening every optional service
+    // would add a separate timeout to the normal connection path.
+    async fn open_for_discovery(service: &GattDeviceService) -> bool {
+        let operation = match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
+            Ok(operation) => operation,
+            Err(error) => {
+                debug!("GATT service open failed: {error:?}");
+                return false;
+            }
+        };
+        let mut pending = PendingQuery(Some(&operation));
+        match timeout(GATT_DISCOVERY_TIMEOUT, operation.clone().into_future()).await {
+            Ok(result) => {
+                pending.0 = None;
+                debug!("GATT service open result: {result:?}");
+                matches!(
+                    result,
+                    Ok(GattOpenStatus::Success | GattOpenStatus::AlreadyOpened)
+                )
+            }
+            Err(_) => {
+                warn!("GATT service open timed out after access denial");
+                false
+            }
+        }
+    }
+
     pub async fn get_characteristics(
         service: &GattDeviceService,
     ) -> Result<Vec<GattCharacteristic>> {
-        // Some services refuse characteristic discovery (AccessDenied) until they have been
-        // opened. Opening shared doesn't stop other apps using the service, and if it fails
-        // discovery is still tried as before.
-        match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
-            Ok(op) => match timeout(GATT_CACHE_TIMEOUT, op.into_future()).await {
-                Ok(Ok(status)) => trace!("service open status {:?}", status),
-                Ok(Err(e)) => debug!("service open failed {:?}", e),
-                Err(_) => warn!("service open timed out, continuing with characteristic discovery"),
-            },
-            Err(e) => debug!("service open failed {:?}", e),
-        }
-        let async_result = match timeout(
-            GATT_CACHE_TIMEOUT,
-            service
-                .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached)?
-                .into_future(),
-        )
-        .await
+        let query = |cache_mode| service.GetCharacteristicsWithCacheModeAsync(cache_mode);
+        let mut async_result = discover_gatt_metadata("characteristic", query).await?;
+        if async_result.Status()? == GattCommunicationStatus::AccessDenied
+            && Self::open_for_discovery(service).await
         {
-            Ok(result) => result?,
-            Err(_) => {
-                warn!("Uncached characteristic discovery timed out, falling back to cached mode");
-                service
-                    .GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Cached)?
-                    .await?
-            }
-        };
+            async_result = discover_gatt_metadata("characteristic", query).await?;
+        }
 
         match async_result.Status() {
             Ok(GattCommunicationStatus::Success) => {
@@ -172,10 +222,9 @@ impl BLEDevice {
                 )
                 .into(),
             )),
-            Ok(status) => {
-                debug!("characteristic read failed due to {:?}", status);
-                Ok(vec![])
-            }
+            Ok(status) => Err(Error::Other(
+                format!("GATT characteristic discovery failed: {status:?}").into(),
+            )),
             Err(e) => Err(Error::Other(
                 format!("get_characteristics for {:?} failed: {:?}", service, e).into(),
             )),
@@ -185,22 +234,10 @@ impl BLEDevice {
     pub async fn get_characteristic_descriptors(
         characteristic: &GattCharacteristic,
     ) -> Result<Vec<GattDescriptor>> {
-        let async_result = match timeout(
-            GATT_CACHE_TIMEOUT,
-            characteristic
-                .GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Uncached)?
-                .into_future(),
-        )
-        .await
-        {
-            Ok(result) => result?,
-            Err(_) => {
-                warn!("Uncached descriptor discovery timed out, falling back to cached mode");
-                characteristic
-                    .GetDescriptorsWithCacheModeAsync(BluetoothCacheMode::Cached)?
-                    .await?
-            }
-        };
+        let async_result = discover_gatt_metadata("descriptor", |cache_mode| {
+            characteristic.GetDescriptorsWithCacheModeAsync(cache_mode)
+        })
+        .await?;
         let status = async_result.Status();
         if status == Ok(GattCommunicationStatus::Success) {
             let results = async_result.Descriptors()?;
@@ -281,7 +318,8 @@ impl BLEDevice {
         let winrt_error = |e| Error::Other(format!("{:?}", e).into());
         let service_result = self.get_gatt_services(BluetoothCacheMode::Cached).await?;
         let status = service_result.Status().map_err(winrt_error)?;
-        if status == GattCommunicationStatus::Success {
+        utils::to_error(status)?;
+        {
             // We need to convert the IVectorView to a Vec, because IVectorView is not Send and so
             // can't be help past the await point below.
             let services: Vec<_> = service_result
@@ -291,10 +329,6 @@ impl BLEDevice {
                 .collect();
             self.services = services;
             debug!("services {:?}", self.services.len());
-        } else {
-            // Do not turn an unreachable/protocol failure into an empty service
-            // list and a misleading "missing characteristic" error in callers.
-            utils::to_error(status)?;
         }
         Ok(self.services.as_slice())
     }
@@ -320,11 +354,13 @@ impl Drop for BLEDevice {
         }
 
         self.services.iter().for_each(|service| {
+            debug!("Closing GATT service {:?}", service.Uuid());
             if let Err(err) = service.Close() {
                 debug!("Drop:remove_gatt_Service {:?}", err);
             }
         });
 
+        debug!("Closing BluetoothLEDevice");
         let result = self.device.Close();
         if let Err(err) = result {
             debug!("Drop:close {:?}", err);

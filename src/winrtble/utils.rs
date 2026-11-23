@@ -27,14 +27,9 @@ use windows::{
 };
 
 pub fn is_encryption_error(err: &windows::core::Error) -> bool {
-    let code = err.code().0;
-    // 0x8065000F: E_BLUETOOTH_ATT_INSUFFICIENT_ENCRYPTION
-    // 0x80650009: E_BLUETOOTH_ATT_INSUFFICIENT_AUTHENTICATION
-    if code == 0x8065000F_u32 as i32 || code == 0x80650009_u32 as i32 {
-        return true;
-    }
-    let msg = err.to_string().to_lowercase();
-    msg.contains("encryption") || msg.contains("insufficient")
+    // ATT insufficient authentication, encryption key size, or encryption.
+    // PREPARE_QUEUE_FULL (0x09) and INSUFFICIENT_RESOURCES (0x11) cannot be fixed by pairing.
+    matches!(err.code().0 as u32, 0x80650005 | 0x8065000C | 0x8065000F)
 }
 
 pub async fn pair_device(device: &BluetoothLEDevice) -> Result<()> {
@@ -45,7 +40,7 @@ pub async fn pair_device(device: &BluetoothLEDevice) -> Result<()> {
         Error::Other(format!("Failed to get DeviceInformationPairing: {:?}", e).into())
     })?;
 
-    if !pairing.IsPaired().unwrap_or(false) {
+    if !pairing.IsPaired()? {
         log::info!("Device is not paired. Initiating pairing...");
         let op = pairing
             .PairAsync()
@@ -57,8 +52,10 @@ pub async fn pair_device(device: &BluetoothLEDevice) -> Result<()> {
             .Status()
             .map_err(|e| Error::Other(format!("Failed to get PairingStatus: {:?}", e).into()))?;
         log::info!("Pairing completed with status: {:?}", status);
-        // 0 = Paired, 3 = AlreadyPaired
-        if status.0 != 0 && status.0 != 3 {
+        use windows::Devices::Enumeration::DevicePairingResultStatus;
+        if status != DevicePairingResultStatus::Paired
+            && status != DevicePairingResultStatus::AlreadyPaired
+        {
             return Err(Error::Other(format!("Pairing failed: {:?}", status).into()));
         }
         // Give Windows a moment to stabilize the encryption state
