@@ -31,6 +31,19 @@ use windows_future::IAsyncOperation;
 
 const GATT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 
+// The caller may cancel discovery before the per-query timeout expires.
+struct PendingQuery<'a, T: windows::core::RuntimeType + 'static>(Option<&'a IAsyncOperation<T>>);
+
+impl<T: windows::core::RuntimeType + 'static> Drop for PendingQuery<'_, T> {
+    fn drop(&mut self) {
+        if let Some(operation) = self.0
+            && let Err(error) = operation.Cancel()
+        {
+            debug!("Failed to cancel GATT discovery: {error:?}");
+        }
+    }
+}
+
 async fn discover_gatt_metadata<T: windows::core::RuntimeType + 'static>(
     attribute: &str,
     query: impl Fn(BluetoothCacheMode) -> windows::core::Result<IAsyncOperation<T>>,
@@ -39,21 +52,22 @@ async fn discover_gatt_metadata<T: windows::core::RuntimeType + 'static>(
     // Service Changed. Starting uncached can stall subsequent requests (#325).
     for cache_mode in [BluetoothCacheMode::Cached, BluetoothCacheMode::Uncached] {
         let operation = query(cache_mode)?;
+        let mut pending = PendingQuery(Some(&operation));
         match timeout(GATT_DISCOVERY_TIMEOUT, operation.clone().into_future()).await {
-            Ok(result) => return Ok(result?),
+            Ok(result) => {
+                pending.0 = None;
+                return Ok(result?);
+            }
             Err(_) => {
-                if let Err(error) = operation.Cancel() {
-                    debug!("Failed to cancel timed-out GATT {attribute} discovery: {error:?}");
-                }
+                drop(pending);
                 if cache_mode == BluetoothCacheMode::Cached {
                     warn!("Cached GATT {attribute} discovery timed out; retrying uncached");
                 }
             }
         }
     }
-    Err(Error::Other(
-        format!("GATT {attribute} discovery timed out").into(),
-    ))
+    warn!("Uncached GATT {attribute} discovery timed out");
+    Err(Error::TimedOut(GATT_DISCOVERY_TIMEOUT * 2))
 }
 
 pub type ConnectedEventHandler = Box<dyn Fn(bool) + Send>;
@@ -125,7 +139,10 @@ impl BLEDevice {
             .device
             .GetGattServicesWithCacheModeAsync(cache_mode)
             .map_err(winrt_error)?;
-        let service_result = async_op.await.map_err(winrt_error)?;
+        let mut pending = PendingQuery(Some(&async_op));
+        let service_result = async_op.clone().await;
+        pending.0 = None;
+        let service_result = service_result.map_err(winrt_error)?;
         Ok(service_result)
     }
 
@@ -295,11 +312,13 @@ impl Drop for BLEDevice {
         }
 
         self.services.iter().for_each(|service| {
+            debug!("Closing GATT service {:?}", service.Uuid());
             if let Err(err) = service.Close() {
                 debug!("Drop:remove_gatt_Service {:?}", err);
             }
         });
 
+        debug!("Closing BluetoothLEDevice");
         let result = self.device.Close();
         if let Err(err) = result {
             debug!("Drop:close {:?}", err);

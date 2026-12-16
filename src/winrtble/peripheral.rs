@@ -37,7 +37,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU16, Ordering},
+    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     sync::{Arc, RwLock},
 };
 use tokio::sync::broadcast;
@@ -76,9 +76,11 @@ pub struct Peripheral {
 
 struct Shared {
     device: tokio::sync::Mutex<Option<BLEDevice>>,
+    closing: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     adapter: Weak<AdapterManager<Peripheral>>,
     address: BDAddr,
     mtu: AtomicU16,
+    generation: AtomicU64,
     connected: AtomicBool,
     ble_services: DashMap<Uuid, BLEService>,
     notifications_channel: broadcast::Sender<ValueNotification>,
@@ -115,6 +117,93 @@ fn should_accept_name(has_complete_name: bool, new_name_is_complete: bool) -> bo
 }
 
 impl Peripheral {
+    /// Preserve optional services while surfacing timeouts for the required service.
+    pub async fn discover_services_with_required(&self, required: Option<Uuid>) -> Result<()> {
+        let mut device = self.shared.device.lock().await;
+        if let Some(ref mut device) = *device {
+            let gatt_services = device.discover_services().await?;
+            for service in gatt_services {
+                let uuid = utils::to_uuid(&service.Uuid().unwrap());
+                if !self.shared.ble_services.contains_key(&uuid) {
+                    match BLEDevice::get_characteristics(service).await {
+                        Ok(characteristics) => {
+                            let characteristics = characteristics
+                                .into_iter()
+                                .fold(
+                                    // Only consider the first characteristic of each UUID
+                                    // This "should" be unique, but of course it's not enforced
+                                    HashMap::<GUID, GattCharacteristic>::new(),
+                                    |mut map, gatt_characteristic| {
+                                        let uuid = gatt_characteristic.Uuid().unwrap_or_default();
+                                        map.entry(uuid).or_insert(gatt_characteristic);
+                                        map
+                                    },
+                                )
+                                .into_values()
+                                .map(|characteristic| async {
+                                    let c = characteristic.clone();
+                                    (
+                                        characteristic,
+                                        BLEDevice::get_characteristic_descriptors(&c)
+                                            .await
+                                            .unwrap_or(Vec::new())
+                                            .into_iter()
+                                            .map(|descriptor| {
+                                                let descriptor =
+                                                    BLEDescriptor::new(c.clone(), descriptor);
+                                                (descriptor.uuid(), descriptor)
+                                            })
+                                            .collect(),
+                                    )
+                                });
+
+                            let characteristics = futures::future::join_all(characteristics)
+                                .await
+                                .into_iter()
+                                .map(|(characteristic, descriptors)| {
+                                    let characteristic =
+                                        BLECharacteristic::new(characteristic, descriptors);
+                                    (characteristic.uuid(), Arc::new(characteristic))
+                                })
+                                .collect();
+
+                            self.shared.ble_services.insert(
+                                uuid,
+                                BLEService {
+                                    uuid,
+                                    characteristics,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            warn!("GATT characteristic discovery failed for {uuid}: {e:?}");
+                            if required == Some(uuid) && matches!(e, Error::TimedOut(_)) {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Err(Error::NotConnected)
+    }
+
+    async fn finish_close(&self, closing: &mut Option<tokio::task::JoinHandle<()>>) -> Result<()> {
+        if let Some(task) = closing {
+            let result = task.await;
+            *closing = None;
+            result.map_err(|error| Error::Other(error.into()))?;
+            self.shared.connected.store(false, Ordering::Relaxed);
+            if let Some(adapter) = self.shared.adapter.upgrade() {
+                adapter.disconnect_if_current(self.shared.address.into(), |current| {
+                    Arc::ptr_eq(&current.shared, &self.shared)
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn new(adapter: Weak<AdapterManager<Self>>, address: BDAddr) -> Self {
         let (broadcast_sender, _) =
             broadcast::channel(crate::common::util::NOTIFICATION_BUFFER_CAPACITY);
@@ -122,8 +211,10 @@ impl Peripheral {
             shared: Arc::new(Shared {
                 adapter,
                 device: tokio::sync::Mutex::new(None),
+                closing: Default::default(),
                 address,
                 mtu: AtomicU16::new(api::DEFAULT_MTU_SIZE),
+                generation: AtomicU64::new(0),
                 connected: AtomicBool::new(false),
                 ble_services: DashMap::new(),
                 notifications_channel: broadcast_sender,
@@ -480,6 +571,8 @@ impl ApiPeripheral for Peripheral {
     /// Ok there has been successful connection. Note that peripherals allow only one connection at
     /// a time. Operations that attempt to communicate with a device will fail until it is connected.
     async fn connect(&self) -> Result<()> {
+        let mut closing = self.shared.closing.lock().await;
+        self.finish_close(&mut closing).await?;
         {
             let device_guard = self.shared.device.lock().await;
             if let Some(d) = &*device_guard
@@ -489,18 +582,26 @@ impl ApiPeripheral for Peripheral {
             }
         }
 
+        let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let adapter_clone = self.shared.adapter.clone();
         let address = self.shared.address;
 
         let connection_status_changed = Box::new({
             let shared_clone = Arc::downgrade(&self.shared);
             move |is_connected| {
-                if let Some(shared) = shared_clone.upgrade() {
-                    shared.connected.store(is_connected, Ordering::Relaxed);
+                let Some(shared) = shared_clone.upgrade() else {
+                    return;
+                };
+                if shared.generation.load(Ordering::Acquire) != generation {
+                    return;
                 }
+                shared.connected.store(is_connected, Ordering::Relaxed);
 
                 if !is_connected && let Some(adapter) = adapter_clone.upgrade() {
-                    adapter.emit(CentralEvent::DeviceDisconnected(address.into()));
+                    adapter.disconnect_if_current(address.into(), |current| {
+                        Arc::ptr_eq(&current.shared, &shared)
+                            && shared.generation.load(Ordering::Acquire) == generation
+                    });
                 }
             }
         });
@@ -508,7 +609,9 @@ impl ApiPeripheral for Peripheral {
         let max_pdu_size_changed = Box::new({
             let shared_clone = Arc::downgrade(&self.shared);
             move |mtu| {
-                if let Some(shared) = shared_clone.upgrade() {
+                if let Some(shared) = shared_clone.upgrade()
+                    && shared.generation.load(Ordering::Acquire) == generation
+                {
                     shared.mtu.store(mtu, Ordering::Relaxed);
                 }
             }
@@ -541,83 +644,25 @@ impl ApiPeripheral for Peripheral {
 
     /// Terminates a connection to the device. This is a synchronous operation.
     async fn disconnect(&self) -> Result<()> {
-        // We need to clear the services because if this device is re-connected,
-        // the cached service objects will no longer be valid (they must be refreshed).
-        self.shared.ble_services.clear();
-        let mut device = self.shared.device.lock().await;
-        *device = None;
-        self.shared.connected.store(false, Ordering::Relaxed);
-        self.emit_event(CentralEvent::DeviceDisconnected(self.shared.address.into()));
-        Ok(())
+        let mut closing = self.shared.closing.lock().await;
+        if closing.is_none() {
+            let device = self.shared.device.lock().await.take();
+            let Some(device) = device else {
+                return Ok(());
+            };
+            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            let shared = self.shared.clone();
+            // WinRT Close may block. Keep the task even if the caller times out.
+            *closing = Some(tokio::task::spawn_blocking(move || {
+                shared.ble_services.clear();
+                drop(device);
+            }));
+        }
+        self.finish_close(&mut closing).await
     }
 
-    /// Discovers all characteristics for the device. This is a synchronous operation.
     async fn discover_services(&self) -> Result<()> {
-        let mut device = self.shared.device.lock().await;
-        if let Some(ref mut device) = *device {
-            let gatt_services = device.discover_services().await?;
-            for service in gatt_services {
-                let uuid = utils::to_uuid(&service.Uuid().unwrap());
-                if !self.shared.ble_services.contains_key(&uuid) {
-                    match BLEDevice::get_characteristics(service).await {
-                        Ok(characteristics) => {
-                            let characteristics = characteristics
-                                .into_iter()
-                                .fold(
-                                    // Only consider the first characteristic of each UUID
-                                    // This "should" be unique, but of course it's not enforced
-                                    HashMap::<GUID, GattCharacteristic>::new(),
-                                    |mut map, gatt_characteristic| {
-                                        let uuid = gatt_characteristic.Uuid().unwrap_or_default();
-                                        map.entry(uuid).or_insert(gatt_characteristic);
-                                        map
-                                    },
-                                )
-                                .into_values()
-                                .map(|characteristic| async {
-                                    let c = characteristic.clone();
-                                    (
-                                        characteristic,
-                                        BLEDevice::get_characteristic_descriptors(&c)
-                                            .await
-                                            .unwrap_or(Vec::new())
-                                            .into_iter()
-                                            .map(|descriptor| {
-                                                let descriptor =
-                                                    BLEDescriptor::new(c.clone(), descriptor);
-                                                (descriptor.uuid(), descriptor)
-                                            })
-                                            .collect(),
-                                    )
-                                });
-
-                            let characteristics = futures::future::join_all(characteristics)
-                                .await
-                                .into_iter()
-                                .map(|(characteristic, descriptors)| {
-                                    let characteristic =
-                                        BLECharacteristic::new(characteristic, descriptors);
-                                    (characteristic.uuid(), Arc::new(characteristic))
-                                })
-                                .collect();
-
-                            self.shared.ble_services.insert(
-                                uuid,
-                                BLEService {
-                                    uuid,
-                                    characteristics,
-                                },
-                            );
-                        }
-                        Err(e) => {
-                            warn!("get_characteristics_async {:?}", e);
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-        Err(Error::NotConnected)
+        self.discover_services_with_required(None).await
     }
 
     /// Write some data to the characteristic. Returns an error if the write couldn't be send or (in
