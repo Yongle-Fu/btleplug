@@ -638,7 +638,8 @@ impl ApiPeripheral for Peripheral {
         Ok(())
     }
 
-    /// Terminates a connection to the device. This is a synchronous operation.
+    /// Wait for the background WinRT close. Dropping this future leaves the
+    /// close pending so the next connect or disconnect can join it safely.
     async fn disconnect(&self) -> Result<()> {
         let mut closing = self.shared.closing.lock().await;
         if closing.is_none() {
