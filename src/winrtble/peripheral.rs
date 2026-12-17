@@ -15,6 +15,7 @@ use super::{
     advertisement_data_type, ble::characteristic::BLECharacteristic,
     ble::descriptor::BLEDescriptor, ble::device::BLEDevice, ble::service::BLEService, utils,
 };
+use crate::common::winrt_state::LinkState;
 use crate::{
     Error, Result,
     api::{
@@ -37,7 +38,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Debug, Display, Formatter},
     pin::Pin,
-    sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, RwLock},
 };
 use tokio::sync::broadcast;
@@ -79,9 +80,7 @@ struct Shared {
     closing: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     adapter: Weak<AdapterManager<Peripheral>>,
     address: BDAddr,
-    mtu: AtomicU16,
-    generation: AtomicU64,
-    connected: AtomicBool,
+    link: LinkState,
     ble_services: DashMap<Uuid, BLEService>,
     notifications_channel: broadcast::Sender<ValueNotification>,
 
@@ -117,13 +116,13 @@ fn should_accept_name(has_complete_name: bool, new_name_is_complete: bool) -> bo
 }
 
 impl Peripheral {
-    /// Preserve optional services while surfacing timeouts for the required service.
+    /// Preserve optional services while surfacing discovery errors for the required service.
     pub async fn discover_services_with_required(&self, required: Option<Uuid>) -> Result<()> {
         let mut device = self.shared.device.lock().await;
         if let Some(ref mut device) = *device {
             let gatt_services = device.discover_services().await?;
             for service in gatt_services {
-                let uuid = utils::to_uuid(&service.Uuid().unwrap());
+                let uuid = utils::to_uuid(&service.Uuid()?);
                 if !self.shared.ble_services.contains_key(&uuid) {
                     match BLEDevice::get_characteristics(service).await {
                         Ok(characteristics) => {
@@ -177,7 +176,7 @@ impl Peripheral {
                         }
                         Err(e) => {
                             warn!("GATT characteristic discovery failed for {uuid}: {e:?}");
-                            if required == Some(uuid) && matches!(e, Error::TimedOut(_)) {
+                            if required == Some(uuid) {
                                 return Err(e);
                             }
                         }
@@ -193,13 +192,15 @@ impl Peripheral {
         if let Some(task) = closing {
             let result = task.await;
             *closing = None;
-            result.map_err(|error| Error::Other(error.into()))?;
-            self.shared.connected.store(false, Ordering::Relaxed);
+            self.shared
+                .link
+                .set_connected(self.shared.link.generation(), false);
             if let Some(adapter) = self.shared.adapter.upgrade() {
                 adapter.disconnect_if_current(self.shared.address.into(), |current| {
                     Arc::ptr_eq(&current.shared, &self.shared)
                 });
             }
+            result.map_err(|error| Error::Other(error.into()))?;
         }
         Ok(())
     }
@@ -213,9 +214,7 @@ impl Peripheral {
                 device: tokio::sync::Mutex::new(None),
                 closing: Default::default(),
                 address,
-                mtu: AtomicU16::new(api::DEFAULT_MTU_SIZE),
-                generation: AtomicU64::new(0),
-                connected: AtomicBool::new(false),
+                link: LinkState::new(api::DEFAULT_MTU_SIZE),
                 ble_services: DashMap::new(),
                 notifications_channel: broadcast_sender,
                 address_type: RwLock::new(None),
@@ -496,7 +495,7 @@ fn parse_service_data(data_type: u8, data: &[u8]) -> Option<(Uuid, Vec<u8>)> {
 
 impl Display for Peripheral {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let connected = if self.shared.connected.load(Ordering::Relaxed) {
+        let connected = if self.shared.link.connected() {
             " connected"
         } else {
             ""
@@ -518,7 +517,7 @@ impl Display for Peripheral {
 
 impl Debug for Peripheral {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        let connected = if self.shared.connected.load(Ordering::Relaxed) {
+        let connected = if self.shared.link.connected() {
             " connected"
         } else {
             ""
@@ -545,7 +544,7 @@ impl ApiPeripheral for Peripheral {
 
     /// Returns the currently negotiated mtu size
     fn mtu(&self) -> u16 {
-        self.shared.mtu.load(Ordering::Relaxed)
+        self.shared.link.mtu()
     }
 
     /// Returns the set of properties associated with the peripheral. These may be updated over time
@@ -564,7 +563,7 @@ impl ApiPeripheral for Peripheral {
 
     /// Returns true iff we are currently connected to the device.
     async fn is_connected(&self) -> Result<bool> {
-        Ok(self.shared.connected.load(Ordering::Relaxed))
+        Ok(self.shared.link.connected())
     }
 
     /// Creates a connection to the device. This is a synchronous operation; if this method returns
@@ -582,7 +581,7 @@ impl ApiPeripheral for Peripheral {
             }
         }
 
-        let generation = self.shared.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation = self.shared.link.advance();
         let adapter_clone = self.shared.adapter.clone();
         let address = self.shared.address;
 
@@ -592,15 +591,14 @@ impl ApiPeripheral for Peripheral {
                 let Some(shared) = shared_clone.upgrade() else {
                     return;
                 };
-                if shared.generation.load(Ordering::Acquire) != generation {
+                if !shared.link.set_connected(generation, is_connected) {
                     return;
                 }
-                shared.connected.store(is_connected, Ordering::Relaxed);
 
                 if !is_connected && let Some(adapter) = adapter_clone.upgrade() {
                     adapter.disconnect_if_current(address.into(), |current| {
                         Arc::ptr_eq(&current.shared, &shared)
-                            && shared.generation.load(Ordering::Acquire) == generation
+                            && shared.link.generation() == generation
                     });
                 }
             }
@@ -609,10 +607,8 @@ impl ApiPeripheral for Peripheral {
         let max_pdu_size_changed = Box::new({
             let shared_clone = Arc::downgrade(&self.shared);
             move |mtu| {
-                if let Some(shared) = shared_clone.upgrade()
-                    && shared.generation.load(Ordering::Acquire) == generation
-                {
-                    shared.mtu.store(mtu, Ordering::Relaxed);
+                if let Some(shared) = shared_clone.upgrade() {
+                    shared.link.set_mtu(generation, mtu);
                 }
             }
         });
@@ -637,7 +633,7 @@ impl ApiPeripheral for Peripheral {
         // Services from a replaced BLEDevice are closed when it drops.
         self.shared.ble_services.clear();
         *d = Some(device);
-        self.shared.connected.store(true, Ordering::Relaxed);
+        self.shared.link.set_connected(generation, true);
         self.emit_event(CentralEvent::DeviceConnected(self.shared.address.into()));
         Ok(())
     }
@@ -650,7 +646,7 @@ impl ApiPeripheral for Peripheral {
             let Some(device) = device else {
                 return Ok(());
             };
-            self.shared.generation.fetch_add(1, Ordering::AcqRel);
+            self.shared.link.advance();
             let shared = self.shared.clone();
             // WinRT Close may block. Keep the task even if the caller times out.
             *closing = Some(tokio::task::spawn_blocking(move || {

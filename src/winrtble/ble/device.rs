@@ -109,11 +109,13 @@ impl BLEDevice {
             .ConnectionStatusChanged(&connection_status_handler)
             .map_err(|_| Error::Other("Could not add connection status handler".into()))?;
 
-        max_pdu_size_changed(gatt_session.MaxPduSize().unwrap());
+        max_pdu_size_changed(gatt_session.MaxPduSize()?);
         let max_pdu_size_changed_handler =
             TypedEventHandler::<GattSession, _>::new(move |sender, _| {
-                if let Some(sender) = sender.as_ref() {
-                    max_pdu_size_changed(sender.MaxPduSize().unwrap());
+                if let Some(sender) = sender.as_ref()
+                    && let Ok(size) = sender.MaxPduSize()
+                {
+                    max_pdu_size_changed(size);
                 }
                 Ok(())
             });
@@ -188,10 +190,9 @@ impl BLEDevice {
                 )
                 .into(),
             )),
-            Ok(status) => {
-                debug!("characteristic read failed due to {:?}", status);
-                Ok(vec![])
-            }
+            Ok(status) => Err(Error::Other(
+                format!("GATT characteristic discovery failed: {status:?}").into(),
+            )),
             Err(e) => Err(Error::Other(
                 format!("get_characteristics for {:?} failed: {:?}", service, e).into(),
             )),
@@ -280,7 +281,8 @@ impl BLEDevice {
         let winrt_error = |e| Error::Other(format!("{:?}", e).into());
         let service_result = self.get_gatt_services(BluetoothCacheMode::Cached).await?;
         let status = service_result.Status().map_err(winrt_error)?;
-        if status == GattCommunicationStatus::Success {
+        utils::to_error(status)?;
+        {
             // We need to convert the IVectorView to a Vec, because IVectorView is not Send and so
             // can't be help past the await point below.
             let services: Vec<_> = service_result
