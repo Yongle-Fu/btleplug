@@ -16,12 +16,65 @@ use std::str::FromStr;
 use uuid::Uuid;
 use windows::core::GUID;
 use windows::{
-    Devices::Bluetooth::GenericAttributeProfile::{
-        GattCharacteristicProperties, GattClientCharacteristicConfigurationDescriptorValue,
-        GattCommunicationStatus,
+    Devices::Bluetooth::{
+        BluetoothLEDevice,
+        GenericAttributeProfile::{
+            GattCharacteristic, GattCharacteristicProperties,
+            GattClientCharacteristicConfigurationDescriptorValue, GattCommunicationStatus,
+        },
     },
     Storage::Streams::{DataReader, IBuffer},
 };
+
+pub fn is_encryption_error(err: &windows::core::Error) -> bool {
+    // ATT insufficient authentication, encryption key size, or encryption.
+    // PREPARE_QUEUE_FULL (0x09) and INSUFFICIENT_RESOURCES (0x11) cannot be fixed by pairing.
+    matches!(err.code().0 as u32, 0x80650005 | 0x8065000C | 0x8065000F)
+}
+
+pub async fn pair_device(device: &BluetoothLEDevice) -> Result<()> {
+    let dev_info = device
+        .DeviceInformation()
+        .map_err(|e| Error::Other(format!("Failed to get DeviceInformation: {:?}", e).into()))?;
+    let pairing = dev_info.Pairing().map_err(|e| {
+        Error::Other(format!("Failed to get DeviceInformationPairing: {:?}", e).into())
+    })?;
+
+    if !pairing.IsPaired()? {
+        log::info!("Device is not paired. Initiating pairing...");
+        let op = pairing
+            .PairAsync()
+            .map_err(|e| Error::Other(format!("PairAsync call failed: {:?}", e).into()))?;
+        let result = op
+            .await
+            .map_err(|e| Error::Other(format!("PairAsync operation failed: {:?}", e).into()))?;
+        let status = result
+            .Status()
+            .map_err(|e| Error::Other(format!("Failed to get PairingStatus: {:?}", e).into()))?;
+        log::info!("Pairing completed with status: {:?}", status);
+        use windows::Devices::Enumeration::DevicePairingResultStatus;
+        if status != DevicePairingResultStatus::Paired
+            && status != DevicePairingResultStatus::AlreadyPaired
+        {
+            return Err(Error::Other(format!("Pairing failed: {:?}", status).into()));
+        }
+        // Give Windows a moment to stabilize the encryption state
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    } else {
+        log::info!("Device is already paired.");
+    }
+    Ok(())
+}
+
+pub async fn pair_from_characteristic(characteristic: &GattCharacteristic) -> Result<()> {
+    let service = characteristic
+        .Service()
+        .map_err(|e| Error::Other(format!("Failed to get Service: {:?}", e).into()))?;
+    let device = service
+        .Device()
+        .map_err(|e| Error::Other(format!("Failed to get Device: {:?}", e).into()))?;
+    pair_device(&device).await
+}
 
 pub fn to_error(status: GattCommunicationStatus) -> Result<()> {
     if status == GattCommunicationStatus::AccessDenied {

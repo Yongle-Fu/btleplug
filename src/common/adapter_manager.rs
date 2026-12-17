@@ -43,6 +43,24 @@ impl<PeripheralType> AdapterManager<PeripheralType>
 where
     PeripheralType: Peripheral + 'static,
 {
+    // A delayed WinRT close must not evict a replacement with the same address.
+    #[cfg(windows)]
+    pub(crate) fn disconnect_if_current(
+        &self,
+        id: PeripheralId,
+        matches: impl FnOnce(&PeripheralType) -> bool,
+    ) {
+        if self
+            .peripherals
+            .remove_if(&id, |_, peripheral| matches(peripheral))
+            .is_some()
+        {
+            let _ = self
+                .events_channel
+                .send(CentralEvent::DeviceDisconnected(id));
+        }
+    }
+
     pub fn emit(&self, event: CentralEvent) {
         if let CentralEvent::DeviceDisconnected(ref id) = event {
             self.peripherals.remove(id);
