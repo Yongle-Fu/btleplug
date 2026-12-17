@@ -22,7 +22,7 @@ use windows::{
         BluetoothLEPreferredConnectionParameters,
         GenericAttributeProfile::{
             GattCharacteristic, GattCommunicationStatus, GattDescriptor, GattDeviceService,
-            GattDeviceServicesResult, GattSession,
+            GattDeviceServicesResult, GattOpenStatus, GattSession, GattSharingMode,
         },
     },
     Foundation::TypedEventHandler,
@@ -169,13 +169,43 @@ impl BLEDevice {
         Ok(status == BluetoothConnectionStatus::Connected)
     }
 
+    // Only open services that refused discovery. Opening every optional service
+    // would add a separate timeout to the normal connection path.
+    async fn open_for_discovery(service: &GattDeviceService) -> bool {
+        let operation = match service.OpenAsync(GattSharingMode::SharedReadAndWrite) {
+            Ok(operation) => operation,
+            Err(error) => {
+                debug!("GATT service open failed: {error:?}");
+                return false;
+            }
+        };
+        let mut pending = PendingQuery(Some(&operation));
+        match timeout(GATT_DISCOVERY_TIMEOUT, operation.clone().into_future()).await {
+            Ok(result) => {
+                pending.0 = None;
+                debug!("GATT service open result: {result:?}");
+                matches!(
+                    result,
+                    Ok(GattOpenStatus::Success | GattOpenStatus::AlreadyOpened)
+                )
+            }
+            Err(_) => {
+                warn!("GATT service open timed out after access denial");
+                false
+            }
+        }
+    }
+
     pub async fn get_characteristics(
         service: &GattDeviceService,
     ) -> Result<Vec<GattCharacteristic>> {
-        let async_result = discover_gatt_metadata("characteristic", |cache_mode| {
-            service.GetCharacteristicsWithCacheModeAsync(cache_mode)
-        })
-        .await?;
+        let query = |cache_mode| service.GetCharacteristicsWithCacheModeAsync(cache_mode);
+        let mut async_result = discover_gatt_metadata("characteristic", query).await?;
+        if async_result.Status()? == GattCommunicationStatus::AccessDenied
+            && Self::open_for_discovery(service).await
+        {
+            async_result = discover_gatt_metadata("characteristic", query).await?;
+        }
 
         match async_result.Status() {
             Ok(GattCommunicationStatus::Success) => {

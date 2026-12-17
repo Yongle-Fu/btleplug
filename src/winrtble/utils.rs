@@ -95,10 +95,10 @@ pub fn to_descriptor_value(
 ) -> GattClientCharacteristicConfigurationDescriptorValue {
     let notify = GattCharacteristicProperties::Notify;
     let indicate = GattCharacteristicProperties::Indicate;
-    if properties & indicate == indicate {
-        GattClientCharacteristicConfigurationDescriptorValue::Indicate
-    } else if properties & notify == notify {
+    if properties & notify == notify {
         GattClientCharacteristicConfigurationDescriptorValue::Notify
+    } else if properties & indicate == indicate {
+        GattClientCharacteristicConfigurationDescriptorValue::Indicate
     } else {
         GattClientCharacteristicConfigurationDescriptorValue::None
     }
@@ -182,5 +182,19 @@ mod tests {
 
         let uuid_expected = Uuid::from_str(uuid_str).unwrap();
         assert_eq!(uuid_converted, uuid_expected);
+    }
+
+    #[test]
+    fn subscription_uses_notify_when_available() {
+        use GattCharacteristicProperties as Flags;
+        use GattClientCharacteristicConfigurationDescriptorValue as Mode;
+        for (flags, expected) in [
+            (Flags::None, Mode::None),
+            (Flags::Indicate, Mode::Indicate),
+            (Flags::Notify, Mode::Notify),
+            (Flags::Notify | Flags::Indicate, Mode::Notify),
+        ] {
+            assert_eq!(to_descriptor_value(flags), expected);
+        }
     }
 }
